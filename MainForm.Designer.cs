@@ -47,6 +47,9 @@ namespace MastercardHost
             this.logLocationToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
             this.fileToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
             this.appToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
+            this.cardGroupToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
+            this.mastercardToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
+            this.pureToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
             this.splitContainer1 = new System.Windows.Forms.SplitContainer();
             this.splitContainer2 = new System.Windows.Forms.SplitContainer();
             this.tabControl_Server_Setting = new System.Windows.Forms.TabControl();
@@ -69,7 +72,6 @@ namespace MastercardHost
             this.button_OpenSerial = new System.Windows.Forms.Button();
             this.comboBox_SerialPort = new System.Windows.Forms.ComboBox();
             this.label_SerialPort = new System.Windows.Forms.Label();
-            this.button_Test = new System.Windows.Forms.Button();
             this.button_ClearScreen = new System.Windows.Forms.Button();
             this.textBox_Script = new System.Windows.Forms.TextBox();
             this.label_Script = new System.Windows.Forms.Label();
@@ -103,7 +105,8 @@ namespace MastercardHost
             // 
             this.menuStrip1.ImageScalingSize = new System.Drawing.Size(20, 20);
             this.menuStrip1.Items.AddRange(new System.Windows.Forms.ToolStripItem[] {
-            this.toolStripMenuItem1});
+            this.toolStripMenuItem1,
+            this.cardGroupToolStripMenuItem});
             resources.ApplyResources(this.menuStrip1, "menuStrip1");
             this.menuStrip1.Name = "menuStrip1";
             // 
@@ -201,6 +204,27 @@ namespace MastercardHost
             resources.ApplyResources(this.appToolStripMenuItem, "appToolStripMenuItem");
             this.appToolStripMenuItem.Text = global::MastercardHost.Properties.Resources.LogInText;
             // 
+            // cardGroupToolStripMenuItem
+            // 
+            this.cardGroupToolStripMenuItem.DropDownItems.AddRange(new System.Windows.Forms.ToolStripItem[] {
+            this.mastercardToolStripMenuItem,
+            this.pureToolStripMenuItem});
+            this.cardGroupToolStripMenuItem.Name = "cardGroupToolStripMenuItem";
+            this.cardGroupToolStripMenuItem.Text = "Card Group";
+            // 
+            // mastercardToolStripMenuItem
+            // 
+            this.mastercardToolStripMenuItem.Name = "mastercardToolStripMenuItem";
+            this.mastercardToolStripMenuItem.Text = "Mastercard";
+            this.mastercardToolStripMenuItem.Checked = true;
+            this.mastercardToolStripMenuItem.Click += new System.EventHandler(this.mastercardToolStripMenuItem_Click);
+            // 
+            // pureToolStripMenuItem
+            // 
+            this.pureToolStripMenuItem.Name = "pureToolStripMenuItem";
+            this.pureToolStripMenuItem.Text = "PURE";
+            this.pureToolStripMenuItem.Click += new System.EventHandler(this.pureToolStripMenuItem_Click);
+            // 
             // splitContainer1
             // 
             resources.ApplyResources(this.splitContainer1, "splitContainer1");
@@ -225,7 +249,6 @@ namespace MastercardHost
             // 
             // splitContainer2.Panel2
             // 
-            this.splitContainer2.Panel2.Controls.Add(this.button_Test);
             this.splitContainer2.Panel2.Controls.Add(this.button_ClearScreen);
             this.splitContainer2.Panel2.Controls.Add(this.textBox_Script);
             this.splitContainer2.Panel2.Controls.Add(this.label_Script);
@@ -380,13 +403,6 @@ namespace MastercardHost
             resources.ApplyResources(this.label_SerialPort, "label_SerialPort");
             this.label_SerialPort.Name = "label_SerialPort";
             // 
-            // button_Test
-            // 
-            resources.ApplyResources(this.button_Test, "button_Test");
-            this.button_Test.Name = "button_Test";
-            this.button_Test.UseVisualStyleBackColor = true;
-            this.button_Test.Click += new System.EventHandler(this.button_Test_Click);
-            // 
             // button_ClearScreen
             // 
             resources.ApplyResources(this.button_ClearScreen, "button_ClearScreen");
@@ -512,6 +528,9 @@ namespace MastercardHost
         private System.Windows.Forms.ToolStripMenuItem logLocationToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem fileToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem appToolStripMenuItem;
+        private System.Windows.Forms.ToolStripMenuItem cardGroupToolStripMenuItem;
+        private System.Windows.Forms.ToolStripMenuItem mastercardToolStripMenuItem;
+        private System.Windows.Forms.ToolStripMenuItem pureToolStripMenuItem;
         private System.Windows.Forms.SplitContainer splitContainer1;
         private System.Windows.Forms.SplitContainer splitContainer2;
         private System.Windows.Forms.TabControl tabControl_Server_Setting;
@@ -542,7 +561,6 @@ namespace MastercardHost
         private System.Windows.Forms.Label label_Config_Info;
         private System.Windows.Forms.ComboBox comboBox_Config;
         private System.Windows.Forms.RichTextBox richTextBox1;
-        private System.Windows.Forms.Button button_Test;
         private System.Windows.Forms.TabPage tabPage_CommSet;
         private System.Windows.Forms.Button button_OpenSerial;
         private System.Windows.Forms.ComboBox comboBox_SerialPort;

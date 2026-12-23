@@ -4,20 +4,25 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net48</TargetFramework>
     <RootNamespace>MastercardHost</RootNamespace>
-    <AssemblyName>MastercardHost</AssemblyName>
+    <AssemblyName>L2 Test Host</AssemblyName>
     <StartupObject>MastercardHost.Program</StartupObject>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationManifest>Properties\app.manifest</ApplicationManifest>
     <Configurations>Release;Debug</Configurations>
-    <AssemblyTitle>MastercardHost</AssemblyTitle>
+    <AssemblyTitle>L2 Test Host</AssemblyTitle>
+    <PackageId>L2TestHost</PackageId>
     <AssemblyCompany>Checkmat International BJJ</AssemblyCompany>
-    <AssemblyProduct>Mastercard Auto Test Host(1.0.0.1)</AssemblyProduct>
-    <AssemblyVersion>1.0.0.3</AssemblyVersion>
-    <FileVersion>1.0.0.3</FileVersion>
+    <AssemblyProduct>L2 Test Host</AssemblyProduct>
+    <Version>1.0.0.4</Version>
+    <AssemblyVersion>1.0.0.4</AssemblyVersion>
+    <FileVersion>1.0.0.4</FileVersion>
+    <InformationalVersion>1.0.0.4</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
 
         <!-- 启用自动绑定重定向 -->
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
     <GenerateBindingRedirectsOutputType>true</GenerateBindingRedirectsOutputType>
+    <GenerateResourceUsePreserializedResources>true</GenerateResourceUsePreserializedResources>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
     <Optimize>False</Optimize>
@@ -52,6 +57,7 @@
     <PackageReference Include="System.Memory" Version="4.5.4" />
     <PackageReference Include="System.Runtime.CompilerServices.Unsafe" Version="4.5.3" />
     <PackageReference Include="System.Buffers" Version="4.5.1" />
+    <PackageReference Include="System.Resources.Extensions" Version="4.7.1" />
   </ItemGroup>
   <ItemGroup>
     <Protobuf Include="Protos\**\*.proto" ProtoRoot="Protos" />
@@ -89,6 +95,7 @@
   </ItemGroup>
   <ItemGroup>
     <Reference Include="PresentationFramework" />
+    <Reference Include="System.Management" />
     <Reference Include="WindowsBase" />
   </ItemGroup>
 </Project>

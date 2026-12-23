@@ -16,6 +16,8 @@ using System.Text;
 using System.Threading;
 using System.Windows;
 using TcpSharp;
+using System.Management;
+using System.Text.RegularExpressions;
 
 
 namespace MastercardHost
@@ -87,6 +89,9 @@ namespace MastercardHost
         private string _connectionIDPOS;
 
         private SerialPort _serialPort;
+        private volatile bool _serialPortFaulted = false;
+        private string _lastPortVidPid = null;
+        private volatile bool _userClosedSerialPort = false;   // 用户手动关闭串口后不再自动重连   // 上次成功打开的串口对应的 USB VID/PID，用于重新枚举后找回端口
         //private SerialPortWorker _serialWorker;
         //private SimpleSerialQueue _serialWorker;
 
@@ -205,7 +210,7 @@ namespace MastercardHost
             _iad = "";
             _script = "";          
 
-            _baudRate = 921600;
+            _baudRate = 115200;
             _parity = Parity.None;
             _stopBits = StopBits.One;
             _dataBits = 8;
@@ -431,6 +436,87 @@ namespace MastercardHost
             set => SetProperty(ref _selectConfig, value);
         }
 
+        private CardGroup _currentCardGroup = CardGroupCatalog.Mastercard;
+
+        public CardGroup CurrentCardGroup
+        {
+            get => _currentCardGroup;
+            private set => SetProperty(ref _currentCardGroup, value);
+        }
+
+        /// <summary>
+        /// Switches the active card group. All later CONFIG/CAPK/REVOCATION_PK
+        /// lookups use the directories of the new group. Selections that belong
+        /// to the previous group are invalidated and the CAPK batch restarts.
+        /// </summary>
+        public void SwitchCardGroup(CardGroup group)
+        {
+            if (group == null)
+            {
+                throw new ArgumentNullException(nameof(group));
+            }
+            if (CurrentCardGroup != null && string.Equals(CurrentCardGroup.Id, group.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            CurrentCardGroup = group;
+            CurrentConfig = null;
+            SelectConfig = null;
+            _capkCounter = 0;
+            MyLogManager.Log($"Card group switched to {group.DisplayName}, ConfigDir: {group.ConfigDirectory}");
+            UpdateLogText($"Card group switched to {group.DisplayName}");
+        }
+
+        /// <summary>
+        /// Resolves a config name inside the active card group (accepts common
+        /// spelling variations such as CONFIG 001 / CONFIG_001).
+        /// </summary>
+        public bool TryResolveCurrentConfigPath(string configName, out string configFilePath)
+        {
+            return CurrentCardGroup.TryResolveConfigPath(configName, out configFilePath);
+        }
+
+        /// <summary>
+        /// Injects a manually built test-tool signal (for example an ACT from the
+        /// embedded Manual Test panel) without going through the local TCP socket.
+        /// The signal is handled exactly like a signal received from the test tool.
+        /// </summary>
+        public void SubmitManualTestSignal(string signalJson)
+        {
+            if (string.IsNullOrEmpty(signalJson))
+            {
+                throw new ArgumentException("Manual test signal must not be empty.", nameof(signalJson));
+            }
+            ProcessFromTestTool(signalJson);
+        }
+
+        /// <summary>
+        /// Downloads the config currently selected in the main UI. Used by the
+        /// embedded manual-test panel's DET shortcut (legacy TestForm behavior).
+        /// </summary>
+        public bool DownloadSelectedConfigManually()
+        {
+            if (string.IsNullOrEmpty(SelectConfig))
+            {
+                MyLogManager.Log("DownloadSelectedConfigManually: no config selected");
+                UpdateLogText("No config selected");
+                return false;
+            }
+
+            string configPath;
+            if (!CurrentCardGroup.TryResolveConfigPath(SelectConfig, out configPath))
+            {
+                MyLogManager.Log($"DownloadSelectedConfigManually: config not found: {SelectConfig}");
+                UpdateLogText($"Config not found: {SelectConfig}");
+                return false;
+            }
+
+            CurrentConfig = SelectConfig;
+            DownloadConfig(configPath, true);
+            return true;
+        }
+
         public bool LoopACTFlag
         {
             get => _loopACTFlag;
@@ -646,74 +732,13 @@ namespace MastercardHost
                     CloseSerialPort();
                 }
 
-                _serialPort = new SerialPort(SelectedPortName, BaudRate, Parity, DataBits, StopBits)
+                _userClosedSerialPort = false;   // 用户主动打开，恢复自动重连
+
+                if (!OpenSerialPortInternal(SelectedPortName, out string error))
                 {
-                    ReadTimeout = 500,
-                    WriteTimeout = 500,
-                    ReadBufferSize = 8192,      // 增大读取缓冲区
-                    WriteBufferSize = 8192,
-                    ReceivedBytesThreshold = 1, // 收到1字节就触发
-                    DtrEnable = true,
-                    RtsEnable = true
-                };
-
-                _serialPort.ErrorReceived += (sender, e) =>
-                {
-                    System.Windows.MessageBox.Show($"COM port {SelectedPortName} error: {e.EventType}");
-                    _serialPort?.Close();
-                    IsCloseSerialEnabled = false;
-                    IsOpenSerialEnabled = true;
-                };
-
-                //_serialPort.DataReceived += (sender, e) =>
-                //{
-                //    MyLogManager.Log($"收到串口数据:{_serialPort.BytesToRead}字节");
-                //    if (_serialPort.BytesToRead > 0 && _serialPort.IsOpen)
-                //    {
-                //        byte[] buffer = new byte[_serialPort.BytesToRead];
-                //        int bytesRead = _serialPort.Read(buffer, 0, buffer.Length);
-                //        MyLogManager.Log($"数据内容：{buffer.ToString()}");
-                //        MyLogManager.Log($"十六进制数据: {BitConverter.ToString(buffer)}");
-
-                //        ProcessFromPOS(buffer);
-                //    }
-                //};
-
-                _serialPort.DataReceived += (sender, e) =>
-                {
-                    lock (_bufferLock) // 保护共享的缓冲区
-                    {
-                        MyLogManager.Log($"收到串口数据:{_serialPort.BytesToRead}字节");
-
-                        if (_serialPort.BytesToRead > 0 && _serialPort.IsOpen)
-                        {
-                            var readBuffer = new byte[_serialPort.BytesToRead];
-                            int bytesRead = _serialPort.Read(readBuffer, 0, readBuffer.Length);
-
-                            // 将新数据追加到我们的累积缓冲区
-                            if (_bufferIndex + bytesRead > _receiveBuffer.Length)
-                            {
-                                // 缓冲区不够大，进行扩容或处理（这里选择扩容）
-                                Array.Resize(ref _receiveBuffer, (_bufferIndex + bytesRead) * 2);
-                                MyLogManager.Log($"缓冲区已扩容至 {_receiveBuffer.Length} 字节");
-                            }
-
-                            Buffer.BlockCopy(readBuffer, 0, _receiveBuffer, _bufferIndex, bytesRead);
-                            _bufferIndex += bytesRead;
-
-                            MyLogManager.Log($"十六进制数据追加后: {BitConverter.ToString(_receiveBuffer, 0, _bufferIndex)}");
-
-                            // 尝试从累积的数据中解析出完整的protobuf消息
-                            ProcessBufferedData();
-                        }
-                    }
-                };
-
-                _serialPort.Open();
-
-                ClearQueue();
-
-                StartWorkerThread();
+                    System.Windows.MessageBox.Show($"Failed to open COM {SelectedPortName}：{error}");
+                    return;
+                }
 
                 // 初始化串口工作线程
                 System.Windows.MessageBox.Show($"{SelectedPortName} opened successfully");
@@ -726,12 +751,250 @@ namespace MastercardHost
             }
         }
 
+        /// <summary>
+        /// 创建并打开串口（不弹对话框），供手动打开与自动重连共用。
+        /// </summary>
+        private bool OpenSerialPortInternal(string portName, out string error)
+        {
+            error = null;
+            try
+            {
+                if (_serialPort != null)
+                {
+                    try { if (_serialPort.IsOpen) _serialPort.Close(); } catch { }
+                    try { _serialPort.Dispose(); } catch { }
+                    _serialPort = null;
+                }
+
+                _serialPort = new SerialPort(portName, BaudRate, Parity, DataBits, StopBits)
+                {
+                    ReadTimeout = 500,
+                    WriteTimeout = 500,
+                    ReadBufferSize = 8192,
+                    WriteBufferSize = 8192,
+                    ReceivedBytesThreshold = 1,
+                    DtrEnable = true,
+                    RtsEnable = true
+                };
+
+                _serialPort.ErrorReceived += (sender, e) =>
+                {
+                    // 串口线程回调，不能弹 MessageBox（跨线程），只记录并标记失效，等待下次发送时重连
+                    MyLogManager.Log($"串口 {portName} 错误: {e.EventType}");
+                    _serialPortFaulted = true;
+                };
+
+                _serialPort.DataReceived += (sender, e) =>
+                {
+                    lock (_bufferLock)
+                    {
+                        MyLogManager.Log($"收到串口数据:{_serialPort.BytesToRead}字节");
+
+                        if (_serialPort.BytesToRead > 0 && _serialPort.IsOpen)
+                        {
+                            var readBuffer = new byte[_serialPort.BytesToRead];
+                            int bytesRead = _serialPort.Read(readBuffer, 0, readBuffer.Length);
+
+                            if (_bufferIndex + bytesRead > _receiveBuffer.Length)
+                            {
+                                Array.Resize(ref _receiveBuffer, (_bufferIndex + bytesRead) * 2);
+                                MyLogManager.Log($"缓冲区已扩容至 {_receiveBuffer.Length} 字节");
+                            }
+
+                            Buffer.BlockCopy(readBuffer, 0, _receiveBuffer, _bufferIndex, bytesRead);
+                            _bufferIndex += bytesRead;
+
+                            MyLogManager.Log($"十六进制数据追加后: {BitConverter.ToString(_receiveBuffer, 0, _bufferIndex)}");
+
+                            ProcessBufferedData();
+                        }
+                    }
+                };
+
+                _serialPort.Open();
+
+                ClearQueue();
+                StartWorkerThread();
+
+                _serialPortFaulted = false;
+                _lastPortVidPid = ExtractVidPid(GetPortDeviceId(portName));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                try { if (_serialPort != null && _serialPort.IsOpen) _serialPort.Close(); } catch { }
+                try { _serialPort?.Dispose(); } catch { }
+                _serialPort = null;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 确保串口可用。USB 拔出/重新枚举后端口会失效或 COM 号变化，这里自动重连（不弹对话框）。
+        /// </summary>
+        private bool TryEnsureSerialPortOpen()
+        {
+            if (_userClosedSerialPort)
+            {
+                MyLogManager.Log("串口已被手动关闭，不自动重连");
+                return false;
+            }
+
+            if (_serialPort != null && _serialPort.IsOpen && !_serialPortFaulted)
+            {
+                return true;
+            }
+
+            string portName = ResolvePortName();
+            if (string.IsNullOrEmpty(portName))
+            {
+                MyLogManager.Log("自动重连失败：未找到可用串口（设备可能未连接或端口已变化）");
+                return false;
+            }
+
+            if (OpenSerialPortInternal(portName, out string error))
+            {
+                if (!string.Equals(SelectedPortName, portName, StringComparison.OrdinalIgnoreCase))
+                {
+                    MyLogManager.Log($"串口端口号已变化: {SelectedPortName} -> {portName}");
+                    SelectedPortName = portName;
+                }
+
+                IsOpenSerialEnabled = false;
+                IsCloseSerialEnabled = true;
+
+                MyLogManager.Log($"串口已自动重新打开: {portName}");
+                UpdateLogText($"串口已自动重新打开: {portName}");
+                return true;
+            }
+
+            MyLogManager.Log($"自动重连串口 {portName} 失败: {error}");
+            return false;
+        }
+
+        /// <summary>优先用原端口名；端口号变了则按上次记录的 USB VID/PID 找回。</summary>
+        private string ResolvePortName()
+        {
+            string[] ports = SerialPort.GetPortNames();
+
+            if (!string.IsNullOrEmpty(SelectedPortName) &&
+                ports.Any(p => string.Equals(p, SelectedPortName, StringComparison.OrdinalIgnoreCase)))
+            {
+                return SelectedPortName;
+            }
+
+            if (!string.IsNullOrEmpty(_lastPortVidPid))
+            {
+                string byDevice = FindPortByVidPid(_lastPortVidPid);
+                if (!string.IsNullOrEmpty(byDevice))
+                {
+                    return byDevice;
+                }
+            }
+
+            return null;
+        }
+
+        private static string GetPortDeviceId(string portName)
+        {
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(
+                    "SELECT DeviceID FROM Win32_PnPEntity WHERE Name LIKE '%(" + portName + ")%'"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        return obj["DeviceID"]?.ToString();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                MyLogManager.Log($"读取串口设备ID失败: {ex.Message}");
+            }
+            return null;
+        }
+
+        private static string FindPortByVidPid(string vidPid)
+        {
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(
+                    "SELECT Name, DeviceID FROM Win32_PnPEntity WHERE Name LIKE '%(COM%'"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        string deviceId = obj["DeviceID"]?.ToString();
+                        if (string.IsNullOrEmpty(deviceId)) continue;
+                        if (deviceId.IndexOf(vidPid, StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                        string name = obj["Name"]?.ToString();
+                        if (string.IsNullOrEmpty(name)) continue;
+
+                        int l = name.LastIndexOf('(');
+                        int rr = name.LastIndexOf(')');
+                        if (l >= 0 && rr > l)
+                        {
+                            return name.Substring(l + 1, rr - l - 1).Trim();
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                MyLogManager.Log($"按 VID/PID 查找串口失败: {ex.Message}");
+            }
+            return null;
+        }
+
+        private static string ExtractVidPid(string deviceId)
+        {
+            if (string.IsNullOrEmpty(deviceId)) return null;
+            var m = Regex.Match(deviceId, @"VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}");
+            return m.Success ? m.Value.ToUpperInvariant() : null;
+        }
+
+        /// <summary>写串口；失败时标记端口失效并尝试重连后重试一次，不再静默丢包。</summary>
+        private void WriteWithRecovery(string type, byte[] data)
+        {
+            try
+            {
+                _serialPort.Write(data, 0, data.Length);
+            }
+            catch (Exception ex)
+            {
+                MyLogManager.Log($"{type} 串口写入失败: {ex.Message}，尝试重新打开串口后重试");
+                _serialPortFaulted = true;
+
+                if (TryEnsureSerialPortOpen())
+                {
+                    try
+                    {
+                        _serialPort.Write(data, 0, data.Length);
+                        MyLogManager.Log($"{type} 重连后重试发送成功");
+                    }
+                    catch (Exception ex2)
+                    {
+                        MyLogManager.Log($"{type} 重连后重试仍失败: {ex2.Message}");
+                        _serialPortFaulted = true;
+                        UpdateLogText($"{type} 发送失败：{ex2.Message}");
+                    }
+                }
+                else
+                {
+                    UpdateLogText($"{type} 发送失败：串口不可用（{ex.Message}）");
+                }
+            }
+        }
+
         // 关闭串口的方法
         private void CloseSerialPort()
         {
             try
             {
                 MyLogManager.Log("开始关闭串口");
+                _userClosedSerialPort = true;   // 手动关闭后不再自动重连
 
                 // 1. 先停止工作线程
                 StopWorkerThread();
@@ -908,26 +1171,21 @@ namespace MastercardHost
                         {
                             if (item.Id == "CONF_NAME")
                             {
-                                if (SelectConfig != null && SelectConfig != "")
+                                if (!string.IsNullOrEmpty(SelectConfig))
                                 {
-                                    string fileName = SelectConfig + ".json";
-                                    string runDir = AppDomain.CurrentDomain.SetupInformation.ApplicationBase;
-                                    string configDir = runDir + "Config\\Config\\";
-                                    if (Directory.Exists(configDir))
+                                    string configPath;
+                                    if (CurrentCardGroup.TryResolveConfigPath(SelectConfig, out configPath))
                                     {
-                                        if (!File.Exists(configDir + fileName))
-                                        {
-                                            System.Windows.MessageBox.Show("Target Config doesn't exist", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                                            MyLogManager.Log($"Target Config{configDir + fileName} doesn't exist");
-                                        }
-                                        else
-                                        {
-                                            DownloadConfig(configDir + fileName, true);
-                                        }
+                                        DownloadConfig(configPath, true);
+                                    }
+                                    else if (!Directory.Exists(CurrentCardGroup.ConfigDirectory))
+                                    {
+                                        System.Windows.MessageBox.Show("No Config Dir to load,Please Check", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                                     }
                                     else
                                     {
-                                        System.Windows.MessageBox.Show("No Config Dir to load,Please Check", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                                        System.Windows.MessageBox.Show("Target Config doesn't exist", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                                        MyLogManager.Log($"Target Config{CurrentCardGroup.GetConfigFilePath(SelectConfig)} doesn't exist");
                                     }
                                 }
                                 else
@@ -939,21 +1197,20 @@ namespace MastercardHost
                     }
                     else if (signalProtocol.Type == "CAPK")
                     {
-                        string fileName = "PAYPASS_CAPK.json";
-                        string runDir = AppDomain.CurrentDomain.SetupInformation.ApplicationBase;
-                        string configDir = runDir + "Config\\CAPK\\";
+                        string configDir = CurrentCardGroup.CapkDirectory;
+                        string capkFilePath = CurrentCardGroup.CapkFilePath;
                         MyLogManager.Log($"CAPK Dir:{configDir}");
 
                         if (Directory.Exists(configDir))
                         {
-                            MyLogManager.Log($"Target CAPK:{configDir + fileName}");
-                            if (!File.Exists(configDir + fileName))
+                            MyLogManager.Log($"Target CAPK:{capkFilePath}");
+                            if (!File.Exists(capkFilePath))
                             {
                                 System.Windows.MessageBox.Show("Target CAPK doesn't exist", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                             }
                             else
                             {
-                                DownloadCAPK(configDir + fileName);
+                                DownloadCAPK(capkFilePath);
                             }
                         }
                         else
@@ -963,21 +1220,20 @@ namespace MastercardHost
                     }
                     else if (signalProtocol.Type == "REVOCATION_PK")
                     {
-                        string fileName = "PAYPASS_Revokey.json";
-                        string runDir = AppDomain.CurrentDomain.SetupInformation.ApplicationBase;
-                        string configDir = runDir + "Config\\Revocation_CAPK\\";
+                        string configDir = CurrentCardGroup.RevocationDirectory;
+                        string revokeyFilePath = CurrentCardGroup.RevocationFilePath;
                         MyLogManager.Log($"Revocation_CAPK Dir:{configDir}");
 
                         if (Directory.Exists(configDir))
                         {
-                            MyLogManager.Log($"Target Revocation_CAPK:{configDir + fileName}");
-                            if (!File.Exists(configDir + fileName))
+                            MyLogManager.Log($"Target Revocation_CAPK:{revokeyFilePath}");
+                            if (!File.Exists(revokeyFilePath))
                             {
                                 System.Windows.MessageBox.Show("Target Revocation_CAPK doesn't exist", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                             }
                             else
                             {
-                                DownloadRevokey(configDir + fileName);
+                                DownloadRevokey(revokeyFilePath);
                             }
                         }
                         else
@@ -1219,9 +1475,12 @@ namespace MastercardHost
         {
             MyLogManager.Log($"调用SendToSerialPort: input type{type}\ninput data:{ByteArrayToHexString(data, 0, data.Length)}\n needAck:{needAck}");
 
-            if (_serialPort == null && !_serialPort.IsOpen)
+            if (!TryEnsureSerialPortOpen())
             {
                 MyLogManager.Log($"串口未打开，无法发送: {type}");
+                UpdateLogText(_userClosedSerialPort
+                    ? $"串口已手动关闭，{type} 未下发（请先点 Open 打开串口）"
+                    : $"串口未打开，{type} 未下发");
                 return;
             }
 
@@ -1246,7 +1505,7 @@ namespace MastercardHost
                     if (wasEmptyBeforeEnqueue)
                     {
                         // 队列原本为空，这是首个操作，立即发送
-                        _serialPort.Write(data, 0, data.Length);
+                        WriteWithRecovery(type, data);
                         MyLogManager.Log($"{type} 立即串口发送（队列首个操作）");
                     }
                     else
@@ -1257,7 +1516,7 @@ namespace MastercardHost
                 else 
                 {
                     MyLogManager.Log($"直接串口发送 {type}");
-                    _serialPort.Write(data, 0, data.Length);
+                    WriteWithRecovery(type, data);
                 }
             }
             catch (Exception ex)
@@ -1297,6 +1556,33 @@ namespace MastercardHost
             }
         }
 
+        private int GetPurePosTransactionResultTimeoutMs(string configName)
+        {
+            const int defaultMs = 1000;
+            try
+            {
+                string path;
+                if (CurrentCardGroup == null || CurrentCardGroup.Id != CardGroupCatalog.PureId ||
+                    !CurrentCardGroup.TryResolveConfigPath(configName, out path) || !File.Exists(path))
+                {
+                    return defaultMs;
+                }
+                JObject doc = JObject.Parse(File.ReadAllText(path));
+                JToken token = doc["PureTestInfo"] == null ? null : doc["PureTestInfo"]["PosTimeoutTransactionResultMs"];
+                if (token == null || token.Type == JTokenType.Null)
+                {
+                    return defaultMs;
+                }
+                int ms = token.Value<int>();
+                return (ms < 0 || ms > 3600000) ? defaultMs : ms;
+            }
+            catch (Exception ex)
+            {
+                MyLogManager.Log($"PURE POS Timeout read failed, fallback {defaultMs} ms: {ex.Message}");
+                return defaultMs;
+            }
+        }
+
         private void TransFormSiganlToPOS(Signal signal)
         {
             bool needAck = signal.signalType == "CONFIG" || signal.signalType == "ACT" || signal.signalType == "TEST_INFO";
@@ -1325,6 +1611,7 @@ namespace MastercardHost
                         if (tag.value.Equals("true"))
                         {
                             needAck = false;
+                            LoopACTFlag = false;
                         }
                         else if (tag.value.Equals("loop"))
                         {
@@ -1333,6 +1620,20 @@ namespace MastercardHost
                         }
                     }
                     signalProtocol.Data.Add(dataProtocol);
+                }
+
+                if (signal.signalType == "ACT" && CurrentCardGroup != null &&
+                    CurrentCardGroup.Id == CardGroupCatalog.PureId &&
+                    !signalProtocol.Data.Any(d => d.Id == "PosTimeoutTransactionResultMs"))
+                {
+                    string cfg = !string.IsNullOrEmpty(CurrentConfig) ? CurrentConfig : SelectConfig;
+                    int posTimeoutMs = GetPurePosTransactionResultTimeoutMs(cfg);
+                    signalProtocol.Data.Add(new SignalDataProtocol
+                    {
+                        Id = "PosTimeoutTransactionResultMs",
+                        Value = posTimeoutMs.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    });
+                    MyLogManager.Log($"PURE POS Timeout (Transaction Result Display): {posTimeoutMs} ms (Config={cfg})");
                 }
 
                 Envelope envelope = new Envelope()
@@ -1490,6 +1791,10 @@ namespace MastercardHost
                                         { "9F40", (aidMsg, val) => aidMsg.AddTermCap = val.Type != JTokenType.Null ? HexStringToByteString(val.Value < string >()) : ByteString.Empty },
                                         { "9F33", (aidMsg, val) => aidMsg.TermCap = val.Type != JTokenType.Null ? HexStringToByteString(val.Value < string >()) : ByteString.Empty },
                                         { "9F2A", (aidMsg, val) => aidMsg.KernelID = val.Type != JTokenType.Null ? HexStringToByteString(val.Value < string >()) : ByteString.Empty},    
+                                        // PURE card group AID parameters
+                                        { "1F02", (aidMsg, val) => aidMsg.PureStatusCheckSupport = val.Type != JTokenType.Null ? HexStringToByteString(val.Value<string>()) : ByteString.Empty },
+                                        { "DF14", (aidMsg, val) => aidMsg.PureDefaultDdol = val.Type != JTokenType.Null ? HexStringToByteString(val.Value<string>()) : ByteString.Empty },
+                                        { "DF830B", (aidMsg, val) => aidMsg.PureMtol = val.Type != JTokenType.Null ? HexStringToByteString(val.Value<string>()) : ByteString.Empty },
                                         // 添加其他映射
                                     };
 
@@ -1539,6 +1844,15 @@ namespace MastercardHost
                                         { "9F79", (termMsg, val) => termMsg.UnProtectEnvelope5 = val.Type != JTokenType.Null ? HexStringToByteString(val.Value < string >()) : ByteString.Empty},
                                         { "FF8102", (termMsg, val) => termMsg.TagsToWriteBeforeGAC = val.Type != JTokenType.Null ? HexStringToByteString(val.Value < string >()) : ByteString.Empty},
                                         { "FF8103", (termMsg, val) => termMsg.TagsToWriteAfterGAC = val.Type != JTokenType.Null ? HexStringToByteString(val.Value < string >()) : ByteString.Empty},                                                                  
+                                        // PURE card group terminal parameters
+                                        { "1F01", (termMsg, val) => termMsg.PureIcs = val.Type != JTokenType.Null ? HexStringToByteString(val.Value<string>()) : ByteString.Empty },
+                                        { "DF8138", (termMsg, val) => termMsg.PureImplementationOptions = val.Type != JTokenType.Null ? HexStringToByteString(val.Value<string>()) : ByteString.Empty },
+                                        { "BF70", (termMsg, val) => termMsg.PureMemorySlotUpdate = val.Type != JTokenType.Null ? HexStringToByteString(val.Value<string>()) : ByteString.Empty },
+                                        { "BF71", (termMsg, val) => termMsg.PureMemorySlotRead = val.Type != JTokenType.Null ? HexStringToByteString(val.Value<string>()) : ByteString.Empty },
+                                        { "DF7F", (termMsg, val) => termMsg.PureCandidateAid = val.Type != JTokenType.Null ? HexStringToByteString(val.Value<string>()) : ByteString.Empty },
+                                        { "9F35", (termMsg, val) => { if (CurrentCardGroup.Id == CardGroupCatalog.PureId) { termMsg.PureTermType = val.Type != JTokenType.Null ? HexStringToByteString(val.Value<string>()) : ByteString.Empty; } } },
+                                        { "9F33", (termMsg, val) => { if (CurrentCardGroup.Id == CardGroupCatalog.PureId) { termMsg.PureTermCap = val.Type != JTokenType.Null ? HexStringToByteString(val.Value<string>()) : ByteString.Empty; } } },
+                                        { "9F40", (termMsg, val) => { if (CurrentCardGroup.Id == CardGroupCatalog.PureId) { termMsg.PureAddTermCap = val.Type != JTokenType.Null ? HexStringToByteString(val.Value<string>()) : ByteString.Empty; } } },
                                         // 添加其他映射
                                     };
 
@@ -1627,6 +1941,12 @@ namespace MastercardHost
             //CAPKList capkList = new CAPKList();
             List<CAPK> capkList = new List<CAPK>();
             bool flag=false;
+            string[] capkRids = CurrentCardGroup.CapkRids;
+            if (_capkCounter < 0 || _capkCounter >= capkRids.Length)
+            {
+                _capkCounter = 0;
+            }
+            string batchRid = capkRids[_capkCounter];
 
             JArray capkParamArray = (JArray)jsonData["CAPKParam"];
             foreach (JObject capkItem in capkParamArray)
@@ -1676,31 +1996,22 @@ namespace MastercardHost
                     }
                 }
 
-                if (_capkCounter == 0)
+                if (string.Equals(capkItem["9F06"]?.Value<string>(), batchRid, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (capkItem["9F06"]?.Value<string>() == "A000000004")
-                    {
-                        capkList.Add(capkMsg);
-                    }
-                }
-                else if(_capkCounter == 1) 
-                {
-                    if (capkItem["9F06"]?.Value<string>() == "B012345678")
-                    {
-                        capkList.Add(capkMsg);
-                    }
+                    capkList.Add(capkMsg);
                 }
             }
 
-            if (_capkCounter == 0)
-            {
-                flag = false;
-                _capkCounter++;
-            }
-            else if (_capkCounter == 1)
+            bool isLastBatch = _capkCounter == capkRids.Length - 1;
+            if (isLastBatch)
             {
                 flag = true;
                 _capkCounter = 0;
+            }
+            else
+            {
+                flag = false;
+                _capkCounter++;
             }
 
             CAPKList capkSendList = new CAPKList()
@@ -1911,9 +2222,7 @@ namespace MastercardHost
                             var configName = signal.signalData.FirstOrDefault(sd => sd.id == "CONF_NAME");
                             if (configName != null && configName.value != null)
                             {
-                                string fileName = configName.value + ".json";
-                                string runDir = AppDomain.CurrentDomain.SetupInformation.ApplicationBase;
-                                string configDir = runDir + "Config\\Config\\";
+                                string configDir = CurrentCardGroup.ConfigDirectory;
                                 MyLogManager.Log($"Config Dir:{configDir}");
 
                                 if (Directory.Exists(configDir))
@@ -1923,10 +2232,11 @@ namespace MastercardHost
                                     UpdateLogText($"Target Config:{configName.value}");
                                     UpdateLogText($"Current Config:{CurrentConfig}");
 
-                                    if (!File.Exists(configDir + fileName))
+                                    string configPath;
+                                    if (!CurrentCardGroup.TryResolveConfigPath(configName.value, out configPath))
                                     {
                                         System.Windows.MessageBox.Show("Target Config doesn't exist", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                                        MyLogManager.Log($"Target Config{configDir + fileName} doesn't exist");
+                                        MyLogManager.Log($"Target Config{CurrentCardGroup.GetConfigFilePath(configName.value)} doesn't exist");
                                     }
                                     else
                                     {
@@ -1934,7 +2244,7 @@ namespace MastercardHost
                                         if (CurrentConfig == null || CurrentConfig == "" || CurrentConfig != configName.value)
                                         {
                                             CurrentConfig = configName.value;
-                                            DownloadConfig(configDir + fileName, false);
+                                            DownloadConfig(configPath, false);
                                             //StartRoundRobinResendCONFIG();
                                         }
                                     }
@@ -2034,21 +2344,20 @@ namespace MastercardHost
                             {
                                 if (item.Id == "CONF_NAME")
                                 {
-                                    if (SelectConfig != null && SelectConfig != "")
+                                    if (!string.IsNullOrEmpty(SelectConfig))
                                     {
-                                        string fileName = SelectConfig + ".json";
-                                        string runDir = AppDomain.CurrentDomain.SetupInformation.ApplicationBase;
-                                        string configDir = runDir + "Config\\Config\\";
+                                        string configDir = CurrentCardGroup.ConfigDirectory;
+                                        string configPath;
                                         if (Directory.Exists(configDir))
                                         {
-                                            if (!File.Exists(configDir + fileName))
+                                            if (!CurrentCardGroup.TryResolveConfigPath(SelectConfig, out configPath))
                                             {
                                                 System.Windows.MessageBox.Show("Target Config doesn't exist", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                                                MyLogManager.Log($"Target Config{configDir + fileName} doesn't exist");
+                                                MyLogManager.Log($"Target Config{CurrentCardGroup.GetConfigFilePath(SelectConfig)} doesn't exist");
                                             }
                                             else
                                             {
-                                                DownloadConfig(configDir + fileName, false);
+                                                DownloadConfig(configPath, false);
                                             }
                                         }
                                         else
@@ -2065,21 +2374,20 @@ namespace MastercardHost
                         }
                         else if (signalProtocol.Type == "CAPK")
                         {
-                            string fileName = "PAYPASS_CAPK.json";
-                            string runDir = AppDomain.CurrentDomain.SetupInformation.ApplicationBase;
-                            string configDir = runDir + "Config\\CAPK\\";
+                            string configDir = CurrentCardGroup.CapkDirectory;
+                            string capkFilePath = CurrentCardGroup.CapkFilePath;
                             MyLogManager.Log($"CAPK Dir:{configDir}");
 
                             if (Directory.Exists(configDir))
                             {
-                                MyLogManager.Log($"Target CAPK:{configDir + fileName}");
-                                if (!File.Exists(configDir + fileName))
+                                MyLogManager.Log($"Target CAPK:{capkFilePath}");
+                                if (!File.Exists(capkFilePath))
                                 {
                                     System.Windows.MessageBox.Show("Target CAPK doesn't exist", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                                 }
                                 else
                                 {
-                                    DownloadCAPK(configDir + fileName);
+                                    DownloadCAPK(capkFilePath);
                                 }
                             }
                             else
@@ -2089,21 +2397,20 @@ namespace MastercardHost
                         }
                         else if (signalProtocol.Type == "REVOCATION_PK")
                         {
-                            string fileName = "PAYPASS_Revokey.json";
-                            string runDir = AppDomain.CurrentDomain.SetupInformation.ApplicationBase;
-                            string configDir = runDir + "Config\\Revocation_CAPK\\";
+                            string configDir = CurrentCardGroup.RevocationDirectory;
+                            string revokeyFilePath = CurrentCardGroup.RevocationFilePath;
                             MyLogManager.Log($"Revocation_CAPK Dir:{configDir}");
 
                             if (Directory.Exists(configDir))
                             {
-                                MyLogManager.Log($"Target Revocation_CAPK:{configDir + fileName}");
-                                if (!File.Exists(configDir + fileName))
+                                MyLogManager.Log($"Target Revocation_CAPK:{revokeyFilePath}");
+                                if (!File.Exists(revokeyFilePath))
                                 {
                                     System.Windows.MessageBox.Show("Target Revocation_CAPK doesn't exist", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                                 }
                                 else
                                 {
-                                    DownloadRevokey(configDir + fileName);
+                                    DownloadRevokey(revokeyFilePath);
                                 }
                             }
                             else
@@ -2157,9 +2464,7 @@ namespace MastercardHost
                         var configName = signal.signalData.FirstOrDefault(sd => sd.id == "CONF_NAME");
                         if (configName != null && configName.value != null)
                         {
-                            string fileName = configName.value + ".json";
-                            string runDir = AppDomain.CurrentDomain.SetupInformation.ApplicationBase;
-                            string configDir = runDir + "Config\\Config\\";
+                            string configDir = CurrentCardGroup.ConfigDirectory;
                             MyLogManager.Log($"Config Dir:{configDir}");
 
                             if (Directory.Exists(configDir))
@@ -2167,17 +2472,18 @@ namespace MastercardHost
                                 MyLogManager.Log($"Target Config:{configName.value}");
                                 MyLogManager.Log($"Current Config:{CurrentConfig}");
 
-                                if (!File.Exists(configDir + fileName))
+                                string configPath;
+                                if (!CurrentCardGroup.TryResolveConfigPath(configName.value, out configPath))
                                 {
                                     System.Windows.MessageBox.Show("Target Config doesn't exist", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                                    MyLogManager.Log($"Target Config{configDir + fileName} doesn't exist");
+                                    MyLogManager.Log($"Target Config{CurrentCardGroup.GetConfigFilePath(configName.value)} doesn't exist");
                                 }
                                 else
                                 {
                                     if (CurrentConfig == null || CurrentConfig == "" || CurrentConfig != configName.value)
                                     {
                                         CurrentConfig = configName.value;
-                                        DownloadConfig(configDir + fileName);
+                                        DownloadConfig(configPath);
                                     }
                                     else
                                     {
@@ -2345,6 +2651,586 @@ namespace MastercardHost
             {
                 MyLogManager.Log($"TransformSignalToTestTool Exception: {ex.Message}");
             }
+        }
+
+        private void ShowPureOutcome(IList<SignalDataProtocol> signalData)
+        {
+            Dictionary<string, string> fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (SignalDataProtocol item in signalData)
+            {
+                if (!string.IsNullOrEmpty(item.Id))
+                {
+                    fields[item.Id] = item.Value ?? string.Empty;
+                }
+            }
+
+            string snapshotHex = GetPureFieldHex(fields, null, "PureOutcomeSnapshot", 0, 0);
+            byte[] snapshot = null;
+            byte[] parsedSnapshot;
+            if (TryParseHexBytes(snapshotHex, out parsedSnapshot))
+            {
+                snapshot = parsedSnapshot;
+            }
+            bool hasValidSnapshot = snapshot != null && snapshot.Length >= 44;
+
+            UpdateLogText("PURE 2.1.8 Kernel Outcome (manual verification):");
+            if (!hasValidSnapshot)
+            {
+                UpdateLogText("PureOutcomeSnapshot: invalid or shorter than 44 bytes; using explicit extension fields where available.");
+            }
+
+            byte value;
+            if (TryGetPureByte(fields, snapshot, "Status", 0, out value))
+            {
+                UpdateLogText("Status: " + FormatPureOutcomeStatus(value));
+            }
+            else
+            {
+                UpdateLogText("Status: missing");
+            }
+
+            if (TryGetPureByte(fields, snapshot, "Start", 1, out value))
+            {
+                UpdateLogText("Start: " + FormatPureStart(value));
+            }
+            else
+            {
+                UpdateLogText("Start: missing");
+            }
+
+            if (TryGetPureByte(fields, snapshot, "OnlineRespData", 2, out value))
+            {
+                UpdateLogText("Online Response Data: " + FormatPureOnlineRespData(value));
+            }
+            else
+            {
+                UpdateLogText("Online Response Data: missing");
+            }
+
+            if (TryGetPureByte(fields, snapshot, "CVM", 3, out value))
+            {
+                UpdateLogText("CVM: " + FormatPureCvm(value));
+            }
+            else
+            {
+                UpdateLogText("CVM: missing");
+            }
+
+            if (TryGetPureByte(fields, snapshot, "InterfacePreference", 5, out value))
+            {
+                UpdateLogText("Alternate Interface Preference: " + FormatPureInterfacePreference(value));
+            }
+            else
+            {
+                UpdateLogText("Alternate Interface Preference: missing");
+            }
+
+            if (TryGetPureByte(fields, snapshot, "FieldOffRequest", 6, out value))
+            {
+                UpdateLogText("Field Off Request: " + FormatPureFieldOffRequest(value));
+            }
+            else
+            {
+                UpdateLogText("Field Off Request: missing");
+            }
+
+            string removalTimeoutHex = GetPureFieldHex(fields, snapshot, "RemovalTimeout", 7, 2);
+            UpdateLogText("Removal Timeout: " + FormatPureRemovalTimeout(removalTimeoutHex));
+
+            byte presentFlag = 0;
+            bool hasPresentFlag = TryGetPureByte(fields, snapshot, "OutcomePresentFlag", 4, out presentFlag);
+            if (hasPresentFlag)
+            {
+                UpdateLogText("Outcome Present Flag: " + FormatPurePresentFlag(presentFlag));
+            }
+            else
+            {
+                UpdateLogText("Outcome Present Flag: missing");
+            }
+
+            UpdateLogText("UI on Outcome Present: " + FormatPureBoolean((presentFlag & 0x80) == 0x80));
+            UpdateLogText("UI on Restart Present: " + FormatPureBoolean((presentFlag & 0x40) == 0x40));
+            UpdateLogText("Data Record Present: " + FormatPureBoolean((presentFlag & 0x20) == 0x20));
+            UpdateLogText("Discretionary Data Present: " + FormatPureBoolean((presentFlag & 0x10) == 0x10));
+            UpdateLogText("Receipt: " + FormatPureBoolean((presentFlag & 0x08) == 0x08));
+
+            UpdateLogText("UI on Outcome:");
+            UpdateLogText("  Message Identifier: " + FormatPureUiMessageIdentifier(GetPureFieldHex(fields, snapshot, "UIOutcomeMessageId", 9, 1)) + "    [UIOutcomeMessageId]");
+            UpdateLogText("  Status: " + FormatPureUiStatus(GetPureFieldHex(fields, snapshot, "UIOutcomeStatus", 10, 1)) + "    [UIOutcomeStatus]");
+            UpdateLogText("  Hold Time: " + FormatPureHoldTime(GetPureFieldHex(fields, snapshot, "UIOutcomeHoldTime", 11, 3)) + "    [UIOutcomeHoldTime]");
+            UpdateLogText("  Language: " + FormatPureLanguage(GetPureFieldHex(fields, snapshot, "UIOutcomeLanguage", 14, 8)) + "    [UIOutcomeLanguage]");
+
+            UpdateLogText("UI on Restart:");
+            UpdateLogText("  Message Identifier: " + FormatPureUiMessageIdentifier(GetPureFieldHex(fields, snapshot, "UIRestartMessageId", 22, 1)) + "    [UIRestartMessageId]");
+            UpdateLogText("  Status: " + FormatPureUiStatus(GetPureFieldHex(fields, snapshot, "UIRestartStatus", 23, 1)) + "    [UIRestartStatus]");
+            UpdateLogText("  Hold Time: " + FormatPureHoldTime(GetPureFieldHex(fields, snapshot, "UIRestartHoldTime", 24, 3)) + "    [UIRestartHoldTime]");
+            UpdateLogText("  Language: " + FormatPureLanguage(GetPureFieldHex(fields, snapshot, "UIRestartLanguage", 27, 8)) + "    [UIRestartLanguage]");
+
+            if (TryGetPureByte(fields, snapshot, "ValueQualifier", 35, out value))
+            {
+                UpdateLogText("Value Qualifier: " + FormatPureValueQualifier(value));
+                if (value == 0x20)
+                {
+                    UpdateLogText("Balance Value: " + GetPureFieldHex(fields, snapshot, "BalanceValue", 36, 6));
+                    UpdateLogText("Currency Code: " + GetPureFieldHex(fields, snapshot, "CurrencyCode", 42, 2));
+                }
+            }
+            else
+            {
+                UpdateLogText("Value Qualifier: missing");
+            }
+
+            UpdateLogText("PURE snapshot: " + NormalizeHex(snapshotHex));
+            UpdateLogText("_____________________________________");
+        }
+
+        private static string NormalizeHex(string value)
+        {
+            return string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim().ToUpperInvariant();
+        }
+
+        private static string GetPureFieldHex(Dictionary<string, string> fields, byte[] snapshot, string id, int offset, int length)
+        {
+            string value;
+            if (fields != null && fields.TryGetValue(id, out value) && !string.IsNullOrWhiteSpace(value))
+            {
+                return NormalizeHex(value);
+            }
+            if (snapshot != null && length > 0 && offset >= 0 && offset + length <= snapshot.Length)
+            {
+                return ByteArrayToHexString(snapshot, offset, length);
+            }
+            return string.Empty;
+        }
+
+        private static bool TryParseHexBytes(string hex, out byte[] bytes)
+        {
+            bytes = null;
+            string normalized = NormalizeHex(hex);
+            if (normalized.Length == 0 || normalized.Length % 2 != 0 || !IsValidHexString(normalized))
+            {
+                return false;
+            }
+            try
+            {
+                bytes = HexStringToByteArray(normalized);
+                return bytes != null;
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
+        }
+
+        private static bool TryParseHexByte(string hex, out byte value)
+        {
+            value = 0;
+            string normalized = NormalizeHex(hex);
+            if (normalized.Length == 1)
+            {
+                normalized = "0" + normalized;
+            }
+            byte[] bytes;
+            if (!TryParseHexBytes(normalized, out bytes) || bytes.Length != 1)
+            {
+                return false;
+            }
+            value = bytes[0];
+            return true;
+        }
+
+        private static bool TryGetPureByte(Dictionary<string, string> fields, byte[] snapshot, string id, int offset, out byte value)
+        {
+            value = 0;
+            return TryParseHexByte(GetPureFieldHex(fields, snapshot, id, offset, 1), out value);
+        }
+
+        private static string FormatPureOutcomeStatus(byte value)
+        {
+            string name;
+            switch (value)
+            {
+                case 0x10:
+                    name = "APPROVED";
+                    break;
+                case 0x20:
+                    name = "DECLINED";
+                    break;
+                case 0x30:
+                    name = "ONLINE REQUEST";
+                    break;
+                case 0x40:
+                    name = "END APPLICATION";
+                    break;
+                case 0x50:
+                    name = "SELECT NEXT";
+                    break;
+                case 0x60:
+                    name = "TRY ANOTHER INTERFACE";
+                    break;
+                case 0x70:
+                    name = "TRY AGAIN";
+                    break;
+                case 0xF0:
+                    name = "N/A";
+                    break;
+                default:
+                    name = "RFU";
+                    break;
+            }
+            return name + " [" + value.ToString("X2") + "]";
+        }
+
+        private static string FormatPureStart(byte value)
+        {
+            string name;
+            switch (value)
+            {
+                case 0x00:
+                    name = "A";
+                    break;
+                case 0x10:
+                    name = "B";
+                    break;
+                case 0x20:
+                    name = "C";
+                    break;
+                case 0x30:
+                    name = "D";
+                    break;
+                case 0xF0:
+                    name = "N/A";
+                    break;
+                default:
+                    name = "RFU";
+                    break;
+            }
+            return name + " [" + value.ToString("X2") + "]";
+        }
+
+        private static string FormatPureOnlineRespData(byte value)
+        {
+            string name;
+            switch (value)
+            {
+                case 0x10:
+                    name = "EMV Data";
+                    break;
+                case 0x20:
+                    name = "Any";
+                    break;
+                case 0xF0:
+                    name = "N/A";
+                    break;
+                default:
+                    name = "RFU";
+                    break;
+            }
+            return name + " [" + value.ToString("X2") + "]";
+        }
+
+        private static string FormatPureCvm(byte value)
+        {
+            string name;
+            switch (value)
+            {
+                case 0x00:
+                    name = "NO CVM";
+                    break;
+                case 0x10:
+                    name = "OBTAIN SIGNATURE";
+                    break;
+                case 0x20:
+                    name = "ONLINE PIN";
+                    break;
+                case 0x30:
+                    name = "CONFIRMATION CODE VERIFIED";
+                    break;
+                case 0xF0:
+                    name = "N/A";
+                    break;
+                default:
+                    name = "RFU";
+                    break;
+            }
+            return name + " [" + value.ToString("X2") + "]";
+        }
+
+        private static string FormatPureInterfacePreference(byte value)
+        {
+            string name;
+            switch (value)
+            {
+                case 0x10:
+                    name = "Contact Chip";
+                    break;
+                case 0xF0:
+                    name = "N/A";
+                    break;
+                default:
+                    name = "RFU";
+                    break;
+            }
+            return name + " [" + value.ToString("X2") + "]";
+        }
+
+        private static string FormatPurePresentFlag(byte value)
+        {
+            List<string> names = new List<string>();
+            if ((value & 0x80) == 0x80)
+            {
+                names.Add("UI on Outcome");
+            }
+            if ((value & 0x40) == 0x40)
+            {
+                names.Add("UI on Restart");
+            }
+            if ((value & 0x20) == 0x20)
+            {
+                names.Add("Data Record");
+            }
+            if ((value & 0x10) == 0x10)
+            {
+                names.Add("Discretionary Data");
+            }
+            if ((value & 0x08) == 0x08)
+            {
+                names.Add("Receipt");
+            }
+            string detail = names.Count == 0 ? "none" : string.Join(", ", names.ToArray());
+            return value.ToString("X2") + " (" + detail + ")";
+        }
+
+        private static string FormatPureBoolean(bool value)
+        {
+            return value ? "YES [1]" : "NO [0]";
+        }
+
+        private static string FormatPureFieldOffRequest(byte value)
+        {
+            if (value == 0xFF)
+            {
+                return "FF (N/A)";
+            }
+            return value.ToString("X2") + " (" + value.ToString() + " x 100 ms = " + ((int)value * 100).ToString() + " ms)";
+        }
+
+        private static string FormatPureRemovalTimeout(string hex)
+        {
+            string normalized = NormalizeHex(hex);
+            if (normalized.Length == 0)
+            {
+                return "missing";
+            }
+            byte[] bytes;
+            bool isBcd = normalized.Length <= 4;
+            int units = 0;
+            if (isBcd)
+            {
+                for (int i = 0; i < normalized.Length; i++)
+                {
+                    char c = normalized[i];
+                    if (c < '0' || c > '9')
+                    {
+                        isBcd = false;
+                        break;
+                    }
+                    units = units * 10 + (c - '0');
+                }
+            }
+            if (isBcd)
+            {
+                return normalized + " (" + units.ToString() + " x 100 ms = " + ((long)units * 100).ToString() + " ms)";
+            }
+            if (TryParseHexBytes(normalized, out bytes) && bytes.Length == 2)
+            {
+                int raw = (bytes[0] << 8) | bytes[1];
+                return normalized + " (invalid n4; raw " + raw.ToString() + " x 100 ms = " + ((long)raw * 100).ToString() + " ms)";
+            }
+            return normalized + " (invalid n4)";
+        }
+
+        private static string FormatPureHoldTime(string hex)
+        {
+            string normalized = NormalizeHex(hex);
+            if (normalized.Length == 0)
+            {
+                return "missing";
+            }
+            byte[] bytes;
+            if (TryParseHexBytes(normalized, out bytes) && bytes.Length == 3)
+            {
+                int units = (bytes[0] << 16) | (bytes[1] << 8) | bytes[2];
+                return normalized + " (" + units.ToString() + " x 100 ms = " + ((long)units * 100).ToString() + " ms)";
+            }
+            return normalized + " (invalid hold time)";
+        }
+
+        private static string FormatPureLanguage(string hex)
+        {
+            string normalized = NormalizeHex(hex);
+            if (normalized.Length == 0)
+            {
+                return "missing";
+            }
+            byte[] bytes;
+            if (!TryParseHexBytes(normalized, out bytes))
+            {
+                return normalized + " (invalid language)";
+            }
+            bool allZero = true;
+            StringBuilder ascii = new StringBuilder();
+            foreach (byte b in bytes)
+            {
+                if (b == 0)
+                {
+                    continue;
+                }
+                allZero = false;
+                if (b < 0x20 || b > 0x7E)
+                {
+                    return normalized + " (non-ASCII)";
+                }
+                ascii.Append((char)b);
+            }
+            if (allZero)
+            {
+                return normalized + " (absent)";
+            }
+            return normalized + " (" + ascii.ToString() + ")";
+        }
+
+        private static string FormatPureValueQualifier(byte value)
+        {
+            string name;
+            switch (value)
+            {
+                case 0x00:
+                    name = "None";
+                    break;
+                case 0x20:
+                    name = "Balance";
+                    break;
+                default:
+                    name = "RFU";
+                    break;
+            }
+            return value.ToString("X2") + " (" + name + ")";
+        }
+
+        private static string FormatPureUiMessageIdentifier(string hex)
+        {
+            byte value;
+            if (!TryParseHexByte(hex, out value))
+            {
+                return "missing";
+            }
+            string name;
+            switch (value)
+            {
+                case 0x03:
+                    name = "Approved";
+                    break;
+                case 0x07:
+                    name = "Not Authorized or Declined";
+                    break;
+                case 0x09:
+                    name = "Enter PIN";
+                    break;
+                case 0x0F:
+                    name = "Processing error";
+                    break;
+                case 0x10:
+                    name = "Remove card";
+                    break;
+                case 0x14:
+                    name = "Welcome";
+                    break;
+                case 0x15:
+                    name = "Present card";
+                    break;
+                case 0x16:
+                    name = "Processing";
+                    break;
+                case 0x17:
+                    name = "Card Read OK. Please remove card";
+                    break;
+                case 0x18:
+                    name = "Insert/swipe";
+                    break;
+                case 0x19:
+                    name = "One card only";
+                    break;
+                case 0x1A:
+                    name = "Approved-Sign";
+                    break;
+                case 0x1B:
+                    name = "Authorising";
+                    break;
+                case 0x1C:
+                    name = "Insert, Swipe or Try Another Card";
+                    break;
+                case 0x1D:
+                    name = "Insert card";
+                    break;
+                case 0x1E:
+                    name = "Clear display";
+                    break;
+                case 0x20:
+                    name = "See phone";
+                    break;
+                case 0x21:
+                    name = "Present card again";
+                    break;
+                case 0xFF:
+                    name = "N/A";
+                    break;
+                default:
+                    name = "RFU";
+                    break;
+            }
+            return value.ToString("X2") + " (" + name + ")";
+        }
+
+        private static string FormatPureUiStatus(string hex)
+        {
+            byte value;
+            if (!TryParseHexByte(hex, out value))
+            {
+                return "missing";
+            }
+            string name;
+            switch (value)
+            {
+                case 0x00:
+                    name = "Not Ready";
+                    break;
+                case 0x01:
+                    name = "Idle";
+                    break;
+                case 0x02:
+                    name = "Ready to Read";
+                    break;
+                case 0x03:
+                    name = "Processing";
+                    break;
+                case 0x04:
+                    name = "Card Read Successfully";
+                    break;
+                case 0x05:
+                    name = "Processing Error";
+                    break;
+                case 0x06:
+                    name = "Collision";
+                    break;
+                case 0xFF:
+                    name = "N/A";
+                    break;
+                default:
+                    name = "RFU";
+                    break;
+            }
+            return value.ToString("X2") + " (" + name + ")";
         }
 
         private void ShowOutcome(string outcome)
@@ -2834,86 +3720,59 @@ namespace MastercardHost
             }
         }
 
-        private void ShowUIReq(string uiReq) 
+        private void ShowUIReq(string uiReq)
         {
-            byte[] bytes = HexStringToByteArray(uiReq);
+            byte[] bytes;
+            try
+            {
+                bytes = HexStringToByteArray(uiReq);
+            }
+            catch (ArgumentException ex)
+            {
+                UpdateLogText("User Interface Request Data: invalid hex (" + ex.Message + ")");
+                return;
+            }
 
             if (bytes != null)
             {
                 UpdateLogText("User Interface Request Data:");
-                //Display Message Identifier
-                switch (bytes[0])
+                if (bytes.Length < 1)
                 {
-                    case 0x17:
-                        UpdateLogText("Message Identifier:  CARD READ OK");
-                        break;
-                    case 0x21:
-                        UpdateLogText("Message Identifier:  TRY AGAIN");
-                        break;
-                    case 0x03:
-                        UpdateLogText("Message Identifier:  APPROVED");
-                        break;
-                    case 0x1A:
-                        UpdateLogText("Message Identifier:  APPROVED – SIGN");
-                        break;
-                    case 0x07:
-                        UpdateLogText("Message Identifier:  DECLINED");
-                        break;
-                    case 0x1C:
-                        UpdateLogText("Message Identifier:  ERROR – OTHER CARD");
-                        break;
-                    case 0x1D:
-                        UpdateLogText("Message Identifier:  INSERT CARD");
-                        break;
-                    case 0x20:
-                        UpdateLogText("Message Identifier:  SEE PHONE");
-                        break;
-                    case 0x1B:
-                        UpdateLogText("Message Identifier:  AUTHORISING – PLEASE WAIT");
-                        break;
-                    case 0x1E:
-                        UpdateLogText("Message Identifier:  CLEAR DISPLAY");
-                        break;
-                    case 0xFF:
-                        UpdateLogText("Message Identifier:  N/A");
-                        break;
-                    default:
-                        UpdateLogText("Message Identifier:  RFU");
-                        break;
+                    UpdateLogText("Message Identifier: missing");
+                    UpdateLogText("Status: missing");
+                    UpdateLogText("Hold Time: missing");
+                    UpdateLogText("Language Preference: missing");
                 }
-                //Display Status
-                switch (bytes[1])
+                else
                 {
-                    case 0x00:
-                        UpdateLogText("Status:  NOT READY");
-                        break;
-                    case 0x01:
-                        UpdateLogText("Status:  IDLE");
-                        break;
-                    case 0x02:
-                        UpdateLogText("Status:  READY TO READ");
-                        break;
-                    case 0x03:
-                        UpdateLogText("Status:  PROCESSING");
-                        break;
-                    case 0x04:
-                        UpdateLogText("Status:  CARD READ SUCCESSFULLY");
-                        break;
-                    case 0x05:
-                        UpdateLogText("Status:  PROCESSING ERROR");
-                        break;
-                    case 0xFF:
-                        UpdateLogText("Status:  N/A");
-                        break;
-                    default:
-                        UpdateLogText("Status:  RFU");
-                        break;
+                    UpdateLogText("Message Identifier: " + FormatPureUiMessageIdentifier(bytes[0].ToString("X2")));
+                    if (bytes.Length >= 2)
+                    {
+                        UpdateLogText("Status: " + FormatPureUiStatus(bytes[1].ToString("X2")));
+                    }
+                    else
+                    {
+                        UpdateLogText("Status: missing");
+                    }
+                    if (bytes.Length >= 5)
+                    {
+                        string holdTime = ByteArrayToHexString(bytes, 2, 3);
+                        UpdateLogText("Hold Time: " + FormatPureHoldTime(holdTime));
+                    }
+                    else
+                    {
+                        UpdateLogText("Hold Time: missing");
+                    }
+                    if (bytes.Length >= 13)
+                    {
+                        string language = ByteArrayToHexString(bytes, 5, 8);
+                        UpdateLogText("Language Preference: " + FormatPureLanguage(language));
+                    }
+                    else
+                    {
+                        UpdateLogText("Language Preference: missing");
+                    }
                 }
-                //Display Hold Time
-                byte[] hold_time = bytes.Skip(2).Take(3).ToArray();
-                UpdateLogText("Hold Time: " + ByteArrayToHexString(hold_time, 0, 3));
-                byte[] language_prefer = bytes.Skip(5).Take(8).ToArray();
-                UpdateLogText("Language Preference: " + ByteArrayToHexString(language_prefer, 0, 8));
                 UpdateLogText("_____________________________________");
             }
         }
@@ -2931,14 +3790,19 @@ namespace MastercardHost
 
             UpdateLogText("_____________________________________");
         }
-        private void ParseOutSignal(IList<SignalDataProtocol> signalData)
-        {
+        private void ParseOutSignal(IList<SignalDataProtocol> signalData) {
+            bool hasPureOutcome = signalData.Any(d => d.Id == "PureOutcomeSnapshot");
+            bool pureOutcomeShown = false;
             foreach (var data in signalData) 
             {
                 switch(data.Id)
                 {
                     case "OPS":
-                        ShowOutcome(data.Value);
+                        // PURE 的扩展 Outcome 已包含更完整的信息，避免旧 8 字节 OPS 再显示一套不完整/错误的结果。
+                        if (!hasPureOutcome)
+                        {
+                            ShowOutcome(data.Value);
+                        }
                         break;
                     case "DataRecord":
                         ShowDataRecord(data.Value);
@@ -2947,10 +3811,21 @@ namespace MastercardHost
                         ShowDiscData(data.Value);
                         break;
                     case "UIRD":
-                        ShowUIReq(data.Value);
+                        // PURE 的 UI 信息由扩展字段（UIOutcome*/UIRestart*）显示，旧 UIRD 不再重复决定标签。
+                        if (!hasPureOutcome)
+                        {
+                            ShowUIReq(data.Value);
+                        }
                         break;
                     case "KernelId":
                         ShowKernelID(data.Value);
+                        break;
+                    case "PureOutcomeSnapshot":
+                        if (!pureOutcomeShown)
+                        {
+                            ShowPureOutcome(signalData);
+                            pureOutcomeShown = true;
+                        }
                         break;
                     default:
                         break;
@@ -3253,21 +4128,20 @@ namespace MastercardHost
                         {
                             if (item.Id == "CONF_NAME")
                             {
-                                if (SelectConfig != null && SelectConfig != "")
+                                if (!string.IsNullOrEmpty(SelectConfig))
                                 {
-                                    string fileName = SelectConfig + ".json";
-                                    string runDir = AppDomain.CurrentDomain.SetupInformation.ApplicationBase;
-                                    string configDir = runDir + "Config\\Config\\";
+                                    string configDir = CurrentCardGroup.ConfigDirectory;
+                                    string configPath;
                                     if (Directory.Exists(configDir))
                                     {
-                                        if (!File.Exists(configDir + fileName))
+                                        if (!CurrentCardGroup.TryResolveConfigPath(SelectConfig, out configPath))
                                         {
                                             System.Windows.MessageBox.Show("Target Config doesn't exist", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                                            MyLogManager.Log($"Target Config{configDir + fileName} doesn't exist");
+                                            MyLogManager.Log($"Target Config{CurrentCardGroup.GetConfigFilePath(SelectConfig)} doesn't exist");
                                         }
                                         else
                                         {
-                                            DownloadConfig(configDir + fileName, true);
+                                            DownloadConfig(configPath, true);
                                         }
                                     }
                                     else
@@ -3284,21 +4158,20 @@ namespace MastercardHost
                     }
                     else if (signalProtocol.Type == "CAPK")
                     {
-                        string fileName = "PAYPASS_CAPK.json";
-                        string runDir = AppDomain.CurrentDomain.SetupInformation.ApplicationBase;
-                        string configDir = runDir + "Config\\CAPK\\";
+                        string configDir = CurrentCardGroup.CapkDirectory;
+                        string capkFilePath = CurrentCardGroup.CapkFilePath;
                         MyLogManager.Log($"CAPK Dir:{configDir}");
 
                         if (Directory.Exists(configDir))
                         {
-                            MyLogManager.Log($"Target CAPK:{configDir + fileName}");
-                            if (!File.Exists(configDir + fileName))
+                            MyLogManager.Log($"Target CAPK:{capkFilePath}");
+                            if (!File.Exists(capkFilePath))
                             {
                                 System.Windows.MessageBox.Show("Target CAPK doesn't exist", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                             }
                             else
                             {
-                                DownloadCAPK(configDir + fileName);
+                                DownloadCAPK(capkFilePath);
                             }
                         }
                         else
@@ -3308,21 +4181,20 @@ namespace MastercardHost
                     }
                     else if (signalProtocol.Type == "REVOCATION_PK")
                     {
-                        string fileName = "PAYPASS_Revokey.json";
-                        string runDir = AppDomain.CurrentDomain.SetupInformation.ApplicationBase;
-                        string configDir = runDir + "Config\\Revocation_CAPK\\";
+                        string configDir = CurrentCardGroup.RevocationDirectory;
+                        string revokeyFilePath = CurrentCardGroup.RevocationFilePath;
                         MyLogManager.Log($"Revocation_CAPK Dir:{configDir}");
 
                         if (Directory.Exists(configDir))
                         {
-                            MyLogManager.Log($"Target Revocation_CAPK:{configDir + fileName}");
-                            if (!File.Exists(configDir + fileName))
+                            MyLogManager.Log($"Target Revocation_CAPK:{revokeyFilePath}");
+                            if (!File.Exists(revokeyFilePath))
                             {
                                 System.Windows.MessageBox.Show("Target Revocation_CAPK doesn't exist", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                             }
                             else
                             {
-                                DownloadRevokey(configDir + fileName);
+                                DownloadRevokey(revokeyFilePath);
                             }
                         }
                         else

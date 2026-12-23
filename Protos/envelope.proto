@@ -56,6 +56,10 @@ message AID{
     optional bytes addTermCap = 27;
     optional bytes termCap = 28;
     optional bytes kernelID = 29;
+    // PURE card group parameters (PURE Contactless Reader/Kernel Test Environment v2.0)
+    optional bytes pureStatusCheckSupport = 30;   // 1F02 Status Check Support flag per AID/TT
+    optional bytes pureDefaultDdol = 31;          // DF14 Default Dynamic Data Authentication DOL
+    optional bytes pureMtol = 32;                // DF830B Mandatory Tag Object List (3-byte tag entries)
 }
 
 message TermParam{
@@ -110,6 +114,15 @@ message TermParam{
     optional bytes unProtectEnvelope5 = 49;      //9F79
     optional bytes tagsToWriteBeforeGAC = 50;    //FF8102
     optional bytes tagsToWriteAfterGAC = 51;     //FF8103
+    // PURE card group parameters (PURE Contactless Reader/Kernel Test Environment v2.0)
+    optional bytes pureIcs = 52;                 // 1F01 ICS (7 bytes, PURE terminal parameter)
+    optional bytes pureImplementationOptions = 53; // DF8138 PURE POS Implementation Options (1 byte, Table 40)
+    optional bytes pureMemorySlotUpdate = 54;    // BF70 Memory Slot Update Template
+    optional bytes pureMemorySlotRead = 55;      // BF71 Memory Slot Read Template
+    optional bytes pureCandidateAid = 56;        // DF7F Candidate AID restriction prefix
+    optional bytes pureTermType = 58;            // 9F35 Terminal Type (PURE terminal param)
+    optional bytes pureTermCap = 59;             // 9F33 Terminal Capabilities (PURE terminal param)
+    optional bytes pureAddTermCap = 60;          // 9F40 Additional Terminal Capabilities (PURE terminal param)
 }
 
 message CAPKList {

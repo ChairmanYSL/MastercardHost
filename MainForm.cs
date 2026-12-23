@@ -22,8 +22,12 @@ namespace MastercardHost
     {
         private MainViewModel _viewModel;
         private int _logLimit;
-        private TestForm _testForm;
         private readonly object _collectionLock = new object();
+        private bool _suppressFileSelectionEvents;
+        private readonly Dictionary<string, string> _lastSelectedConfigByGroup =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private SplitContainer _manualLogSplitContainer;
+        private ManualTestPanel _manualTestPanel;
 
         public MainForm()
         {
@@ -32,6 +36,8 @@ namespace MastercardHost
             BindViewModel();
             TranslateLanguage();
             InitLogLimitStatus();
+            InitializeIntegratedManualTest();
+            InitializeCardGroupMenu();
         }
 
         public MainViewModel MainViewModel
@@ -258,24 +264,6 @@ namespace MastercardHost
             }
         }
 
-        private void button_Test_Click(object sender, EventArgs e)
-        {
-            if (_testForm == null || _testForm.IsDisposed)
-            {
-                _testForm = new TestForm(this);
-                _testForm.Closed += (s, args) => _testForm = null; // 确保引用被清除
-                _testForm.Show();
-                _viewModel.OnLoopACTSend += (acitonName) =>
-                {
-                    _testForm.HandleLoopACTActionRequest(acitonName);
-                };
-            }
-            else
-            {
-                _testForm.Focus(); // 如果窗口已打开，将焦点移至该窗口
-            }
-        }
-
         private void comboBox_SerialPort_SelectedIndexChanged(object sender, EventArgs e)
         {
             //获取当前选中的串口号，设置到ViewModel中
@@ -336,48 +324,248 @@ namespace MastercardHost
             MyLogManager.Log(_viewModel.ServerIPAddr + "已选中");
         }
 
-        private void comboBox_Config_DropDown(object sender, EventArgs e)
+        private void InitializeCardGroupMenu()
         {
-            string runDir = AppDomain.CurrentDomain.SetupInformation.ApplicationBase;
-            string configDir = runDir + "Config\\Config\\";
-            MyLogManager.Log($"Config Dir:{configDir}");
+            ApplyCardGroup(CardGroupCatalog.Mastercard, true);
+        }
 
-            if (Directory.Exists(configDir))
+        private void ApplyCardGroup(CardGroup group, bool initial)
+        {
+            mastercardToolStripMenuItem.Checked = group.Id == CardGroupCatalog.MastercardId;
+            pureToolStripMenuItem.Checked = group.Id == CardGroupCatalog.PureId;
+
+            _viewModel.SwitchCardGroup(group);
+            if (_manualTestPanel != null)
             {
-                string[] files = Directory.GetFiles(configDir);
-                if (files.Length == 0)
-                {
-                    System.Windows.MessageBox.Show("No config file available", "Error", (MessageBoxButton)MessageBoxButtons.OK, (MessageBoxImage)MessageBoxIcon.Error);
-                    MyLogManager.Log("No config file available");
-                    return;
-                }
+                _manualTestPanel.SetCardGroup(group);
+            }
+            RefreshConfigList(group, false);
+            RefreshAuxiliaryLists(group);
+
+            if (!initial)
+            {
+                MyLogManager.Log($"Card group changed to {group.DisplayName}");
+            }
+        }
+
+        private void RefreshConfigList(CardGroup group, bool showMessage)
+        {
+            string[] names = group.GetConfigNames();
+            if (names.Length == 0 && showMessage)
+            {
+                System.Windows.MessageBox.Show("No config file available", "Error", (MessageBoxButton)MessageBoxButtons.OK, (MessageBoxImage)MessageBoxIcon.Error);
+                MyLogManager.Log($"No config file available in {group.ConfigDirectory}");
+            }
+            if (names.Length == 0)
+            {
+                MyLogManager.Log($"No config file available in {group.ConfigDirectory}");
+            }
+
+            _suppressFileSelectionEvents = true;
+            try
+            {
                 comboBox_Config.Items.Clear();
-                foreach (string file in files)
+                comboBox_Config.Items.AddRange(names);
+            }
+            finally
+            {
+                _suppressFileSelectionEvents = false;
+            }
+
+            string desired = null;
+            string remembered;
+            if (_lastSelectedConfigByGroup.TryGetValue(group.Id, out remembered) && names.Contains(remembered, StringComparer.OrdinalIgnoreCase))
+            {
+                desired = remembered;
+            }
+            else if (!string.IsNullOrEmpty(group.DefaultConfigName) && names.Contains(group.DefaultConfigName, StringComparer.OrdinalIgnoreCase))
+            {
+                desired = group.DefaultConfigName;
+            }
+            else if (names.Length > 0)
+            {
+                desired = names[0];
+            }
+
+            if (desired != null)
+            {
+                string actual = names.First(name => string.Equals(name, desired, StringComparison.OrdinalIgnoreCase));
+                _suppressFileSelectionEvents = true;
+                try
                 {
-                    //去掉文件的后缀名，只显示文件名
-                    string fileName = file.Substring(file.LastIndexOf("\\") + 1);
-                    fileName = fileName.Substring(0, fileName.LastIndexOf("."));
-                    comboBox_Config.Items.Add(fileName);
+                    comboBox_Config.SelectedItem = actual;
                 }
+                finally
+                {
+                    _suppressFileSelectionEvents = false;
+                }
+                _viewModel.SelectConfig = actual;
+                _lastSelectedConfigByGroup[group.Id] = actual;
+                MyLogManager.Log($"Card group {group.DisplayName}: config list refreshed ({names.Length} files), selected '{actual}'");
             }
             else
             {
-                System.Windows.MessageBox.Show("No config file available", "Error", (MessageBoxButton)MessageBoxButtons.OK, (MessageBoxImage)MessageBoxIcon.Error);
-                MyLogManager.Log("No config file available");
-
+                comboBox_Config.SelectedIndex = -1;
+                _viewModel.SelectConfig = null;
             }
+        }
+
+        private void RefreshAuxiliaryLists(CardGroup group)
+        {
+            string[] capkFiles = group.GetCapkFileNames();
+            comboBox_CAPK.Items.Clear();
+            foreach (string file in capkFiles)
+            {
+                comboBox_CAPK.Items.Add(file);
+            }
+            if (capkFiles.Length > 0)
+            {
+                comboBox_CAPK.SelectedItem = capkFiles.Contains(group.CapkFileName, StringComparer.OrdinalIgnoreCase)
+                    ? capkFiles.First(file => string.Equals(file, group.CapkFileName, StringComparison.OrdinalIgnoreCase))
+                    : capkFiles[0];
+            }
+
+            string[] revokeyFiles = group.GetRevocationFileNames();
+            comboBox_Revokey.Items.Clear();
+            foreach (string file in revokeyFiles)
+            {
+                comboBox_Revokey.Items.Add(file);
+            }
+            if (revokeyFiles.Length > 0)
+            {
+                comboBox_Revokey.SelectedItem = revokeyFiles.Contains(group.RevocationFileName, StringComparer.OrdinalIgnoreCase)
+                    ? revokeyFiles.First(file => string.Equals(file, group.RevocationFileName, StringComparison.OrdinalIgnoreCase))
+                    : revokeyFiles[0];
+            }
+        }
+
+        private void mastercardToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            ApplyCardGroup(CardGroupCatalog.Mastercard, false);
+        }
+
+        private void pureToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            ApplyCardGroup(CardGroupCatalog.Pure, false);
+        }
+
+        private void comboBox_Config_DropDown(object sender, EventArgs e)
+        {
+            RefreshConfigList(_viewModel.CurrentCardGroup, true);
         }
 
         private void comboBox_Config_SelectedIndexChanged(object sender, EventArgs e)
         {
-            _viewModel.SelectConfig = comboBox_Config.SelectedItem.ToString();
+            if (_suppressFileSelectionEvents)
+            {
+                return;
+            }
+            if (comboBox_Config.SelectedItem == null)
+            {
+                _viewModel.SelectConfig = null;
+                return;
+            }
+            string selected = comboBox_Config.SelectedItem.ToString();
+            _viewModel.SelectConfig = selected;
+            _lastSelectedConfigByGroup[_viewModel.CurrentCardGroup.Id] = selected;
             richTextBox1.Text += richTextBox1.Text + "Download config " + _viewModel.SelectConfig + Environment.NewLine;
-            MyLogManager.Log("下载配置" + _viewModel.ServerIPAddr);
+            MyLogManager.Log($"Selected {_viewModel.CurrentCardGroup.DisplayName} config: {selected}");
+        }
+
+        /// <summary>
+        /// Embeds the former TestForm manual-test workspace in the main window:
+        /// [Connection / Config] | [Manual Test] | [Log]. No separate TestForm is opened.
+        /// </summary>
+        private void InitializeIntegratedManualTest()
+        {
+            this.SuspendLayout();
+            try
+            {
+                // Fit the default window to the current desktop while keeping the three columns usable.
+                System.Drawing.Rectangle workArea = Screen.PrimaryScreen.WorkingArea;
+                int clientWidth = Math.Min(1500, Math.Max(1100, workArea.Width - 24));
+                int clientHeight = Math.Min(760, Math.Max(650, workArea.Height - 56));
+                this.ClientSize = new System.Drawing.Size(clientWidth, clientHeight);
+                this.MinimumSize = new System.Drawing.Size(Math.Min(1180, clientWidth), Math.Min(680, clientHeight));
+
+                _manualTestPanel = new ManualTestPanel(_viewModel);
+                _manualTestPanel.Name = "manualTestPanel";
+                _manualTestPanel.Dock = DockStyle.Fill;
+
+                if (richTextBox1.Parent != null)
+                {
+                    richTextBox1.Parent.Controls.Remove(richTextBox1);
+                }
+
+                _manualLogSplitContainer = new SplitContainer();
+                _manualLogSplitContainer.Name = "splitContainerManualLog";
+                _manualLogSplitContainer.Dock = DockStyle.Fill;
+                _manualLogSplitContainer.Orientation = Orientation.Vertical;
+                _manualLogSplitContainer.SplitterWidth = 6;
+                _manualLogSplitContainer.FixedPanel = FixedPanel.Panel1;
+                _manualLogSplitContainer.Panel1.Controls.Add(_manualTestPanel);
+
+                richTextBox1.Dock = DockStyle.Fill;
+                _manualLogSplitContainer.Panel2.Controls.Add(richTextBox1);
+
+                splitContainer1.Panel2.Controls.Add(_manualLogSplitContainer);
+                splitContainer1.FixedPanel = FixedPanel.Panel1;
+                splitContainer1.SplitterWidth = 6;
+
+                _viewModel.OnLoopACTSend += _manualTestPanel.HandleLoopActRequest;
+                this.FormClosed += MainForm_FormClosed;
+
+                ConfigureIntegratedManualLayout();
+            }
+            finally
+            {
+                this.ResumeLayout(true);
+            }
+        }
+
+        private void ConfigureIntegratedManualLayout()
+        {
+            if (_manualLogSplitContainer == null)
+            {
+                return;
+            }
+            try
+            {
+                this.splitContainer1.Panel1MinSize = 330;
+                this.splitContainer1.Panel2MinSize = 620;
+                int leftWidth = Math.Max(340, Math.Min(388, this.splitContainer1.Width / 4));
+                if (this.splitContainer1.Width > leftWidth + this.splitContainer1.Panel2MinSize + this.splitContainer1.SplitterWidth)
+                {
+                    this.splitContainer1.SplitterDistance = leftWidth;
+                }
+
+                this._manualLogSplitContainer.Panel1MinSize = 480;
+                this._manualLogSplitContainer.Panel2MinSize = 260;
+                int rightAreaWidth = this._manualLogSplitContainer.Width;
+                int manualWidth = Math.Max(this._manualLogSplitContainer.Panel1MinSize,
+                    Math.Min(756, rightAreaWidth - this._manualLogSplitContainer.Panel2MinSize - this._manualLogSplitContainer.SplitterWidth));
+                if (rightAreaWidth > manualWidth + this._manualLogSplitContainer.Panel2MinSize + this._manualLogSplitContainer.SplitterWidth)
+                {
+                    this._manualLogSplitContainer.SplitterDistance = manualWidth;
+                }
+            }
+            catch (Exception ex)
+            {
+                MyLogManager.Log("ConfigureIntegratedManualLayout exception: " + ex.Message);
+            }
+        }
+
+        private void MainForm_FormClosed(object sender, FormClosedEventArgs e)
+        {
+            if (_manualTestPanel != null)
+            {
+                _viewModel.OnLoopACTSend -= _manualTestPanel.HandleLoopActRequest;
+            }
         }
 
         private void MainForm_Load(object sender, EventArgs e)
         {
-
+            ConfigureIntegratedManualLayout();
         }
     }
 }
